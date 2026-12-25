@@ -74,19 +74,23 @@ jobs:
           git config user.name 'veriko-labs[bot]'
           git config user.email '330955500+veriko-labs[bot]@users.noreply.github.com'
           pr_number="$(gh pr list --head automation/sync-profile-readme --base main --state open --json number --jq '.[0].number // empty')"
-          if [[ -n "$pr_number" ]]; then
-            git fetch --quiet origin automation/sync-profile-readme
-            git switch --force-create automation/sync-profile-readme origin/automation/sync-profile-readme
-          else
-            git switch --force-create automation/sync-profile-readme origin/main
+          # El contenido se renderizó sobre main: la rama del bot se rehace
+          # desde ahí en cada corrida, así siempre se puede fusionar.
+          remote_tip=''
+          if git fetch --quiet origin +automation/sync-profile-readme:refs/remotes/origin/automation/sync-profile-readme; then
+            remote_tip="$(git rev-parse refs/remotes/origin/automation/sync-profile-readme)"
           fi
+          git switch --force-create automation/sync-profile-readme
           git add profile
-          if git diff --cached --quiet; then
+          git commit --message 'Sincronizar el README del perfil'
+          if [[ -n "$pr_number" && -n "$remote_tip" ]] \
+            && git merge-base --is-ancestor origin/main "$remote_tip" \
+            && git diff --quiet "$remote_tip" HEAD; then
             echo 'El PR ya lleva estos cambios; nada que hacer.'
             exit 0
           fi
-          git commit --message 'Sincronizar el README del perfil'
-          git push --force-with-lease origin HEAD:automation/sync-profile-readme
+          git push --force-with-lease="automation/sync-profile-readme:$remote_tip" \
+            origin automation/sync-profile-readme
           if [[ -z "$pr_number" ]]; then
             gh pr create --base main --head automation/sync-profile-readme --title 'Sincronizar el README del perfil' --body-file /tmp/pr-body.md
           else

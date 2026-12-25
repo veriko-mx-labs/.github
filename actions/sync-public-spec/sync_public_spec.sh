@@ -6,6 +6,8 @@ readonly BASE_BRANCH
 readonly KEEPALIVE_BRANCH='automation/keep-schedules-active'
 readonly KEEPALIVE_DAYS=45
 readonly PR_TITLE='Sincronizar el spec público'
+readonly COMMIT_MESSAGE='Sincronizar el spec público'
+readonly CI_WORKFLOW="${CI_WORKFLOW:-CI}"
 readonly DRAFT="${DRAFT:-false}"
 readonly SUMMARY_FILE="${SUMMARY_FILE:-}"
 
@@ -77,12 +79,28 @@ pr_number="$(gh pr list \
   --json number \
   --jq '.[0].number // empty')"
 
-if [[ -n "$pr_number" ]]; then
-  git fetch --quiet origin "$SYNC_BRANCH"
-  git switch --force-create "$SYNC_BRANCH" "origin/$SYNC_BRANCH"
-else
-  git fetch --quiet origin "$SYNC_BRANCH" || true
-  git switch --force-create "$SYNC_BRANCH" "origin/$BASE_BRANCH"
+# La rama se arma siempre sobre la base actual: la fusión es por avance rápido
+# y GitHub no corre el CI de un PR con conflictos. Los commits del bot se
+# descartan porque se regeneran; los que alguien agregó se conservan.
+git fetch --quiet origin "$BASE_BRANCH"
+remote_tip=''
+if git fetch --quiet origin "+$SYNC_BRANCH:refs/remotes/origin/$SYNC_BRANCH"; then
+  remote_tip="$(git rev-parse "refs/remotes/origin/$SYNC_BRANCH")"
+fi
+
+git switch --force-create "$SYNC_BRANCH" "origin/$BASE_BRANCH"
+
+if [[ -n "$pr_number" && -n "$remote_tip" ]]; then
+  while read -r commit; do
+    if [[ "$(git show -s --format=%s "$commit")" == "$COMMIT_MESSAGE" ]]; then
+      continue
+    fi
+    if ! git cherry-pick --allow-empty "$commit" </dev/null; then
+      git cherry-pick --abort || true
+      echo "::error::El commit ${commit:0:7} de $SYNC_BRANCH no aplica sobre $BASE_BRANCH. Resuelve el conflicto en la rama; la sincronización no la modificó." >&2
+      exit 1
+    fi
+  done < <(git rev-list --reverse --no-merges "origin/$BASE_BRANCH..$remote_tip")
 fi
 
 mkdir -p "$(dirname "$SPEC_PATH")"
@@ -101,12 +119,16 @@ fi
 git add --all
 
 if ! git diff --cached --quiet; then
-  git commit --message 'Sincronizar el spec público'
-  if [[ -n "$pr_number" ]]; then
-    git push origin "HEAD:$SYNC_BRANCH"
-  else
-    git push --force-with-lease origin "HEAD:$SYNC_BRANCH"
-  fi
+  git commit --message "$COMMIT_MESSAGE"
+fi
+
+if [[ -n "$pr_number" && -n "$remote_tip" ]] \
+  && git merge-base --is-ancestor "origin/$BASE_BRANCH" "$remote_tip" \
+  && git diff --quiet "$remote_tip" HEAD; then
+  echo "$SYNC_BRANCH ya lleva este contenido sobre $BASE_BRANCH; no hace falta empujarla."
+else
+  git push --force-with-lease="$SYNC_BRANCH:$remote_tip" \
+    origin "$SYNC_BRANCH"
 fi
 
 cat > "$body_file" <<EOF
@@ -140,8 +162,8 @@ else
 fi
 
 wait_for_checks() {
-  local pending total
-  for _ in $(seq 1 120); do
+  local pending ci_total
+  for _ in $(seq 1 "${CHECK_ATTEMPTS:-120}"); do
     if ! gh pr checks "$pr_number" \
       --repo "$GITHUB_REPOSITORY" \
       --json name,bucket,link,workflow > "$checks_file"; then
@@ -150,12 +172,14 @@ wait_for_checks() {
       fi
     fi
 
-    total="$(jq 'length' "$checks_file")"
+    # Sólo cuenta como terminado si corrió el CI del repositorio: otros checks,
+    # como CodeQL, aparecen aunque ese workflow no haya arrancado.
+    ci_total="$(jq --arg ci "$CI_WORKFLOW" '[.[] | select(.workflow == $ci)] | length' "$checks_file")"
     pending="$(jq '[.[] | select(.bucket == "pending")] | length' "$checks_file")"
-    if (( total > 0 && pending == 0 )); then
+    if (( ci_total > 0 && pending == 0 )); then
       return 0
     fi
-    sleep 10
+    sleep "${CHECK_INTERVAL:-10}"
   done
   return 1
 }
@@ -164,7 +188,7 @@ if ! wait_for_checks; then
   cat > "$body_file" <<EOF
 ## Resultado
 
-**Rojo — el CI no terminó dentro de 20 minutos.**
+**Rojo — el CI no arrancó o no terminó dentro de 20 minutos.**
 
 - Fuente: [$SPEC_URL]($SPEC_URL)
 - Copia: \`$SPEC_PATH\`

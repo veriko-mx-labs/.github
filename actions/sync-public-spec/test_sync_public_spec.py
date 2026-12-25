@@ -101,13 +101,18 @@ FAKE_JQ_PY = textwrap.dedent(
     from pathlib import Path
 
     argv = sys.argv[1:]
+    ci = None
+    if "--arg" in argv:
+        start = argv.index("--arg")
+        ci = argv[start + 2]
+        del argv[start : start + 3]
     positional = [a for a in argv if a != "-r"]
     filter_ = positional[0]
     source = positional[1] if len(positional) > 1 else None
     data = json.loads(Path(source).read_text(encoding="utf-8")) if source else json.load(sys.stdin)
 
-    if filter_ == "length":
-        print(len(data))
+    if "$ci" in filter_:
+        print(len([c for c in data if c.get("workflow") == ci]))
     elif "pending" in filter_:
         print(len([c for c in data if c.get("bucket") == "pending"]))
     elif "fail" in filter_ and "select" in filter_ and "link" not in filter_.split("|")[-1]:
@@ -221,6 +226,8 @@ class SyncPublicSpecTest(unittest.TestCase):
             "FAKE_GH_PR_NUMBER": "",
             "FAKE_GH_CHECKS_JSON": '[{"name":"job","bucket":"pass","link":"x","workflow":"CI"}]',
             "FAKE_CURL_SOURCE": str(self.new_spec),
+            "CHECK_ATTEMPTS": "1",
+            "CHECK_INTERVAL": "0",
         }
 
     def _git(self, *args: str) -> str:
@@ -316,6 +323,104 @@ class SyncPublicSpecTest(unittest.TestCase):
         for call in edit_calls:
             self.assertNotIn("--reviewer", call)
         self.assertNotIn("pr ready", log)
+
+    # -- la rama del bot se rehace sobre la base ----------------------------
+
+    BRANCH = "automation/sync-public-spec"
+
+    def _commit_on(self, branch: str, path: str, content: str, message: str) -> None:
+        self._git("switch", "--quiet", branch)
+        target = self.work / path
+        target.write_text(content, encoding="utf-8")
+        self._git("add", "--all")
+        self._git("commit", "--quiet", "--message", message)
+
+    def _open_bot_branch(self) -> None:
+        self._git("branch", self.BRANCH, "main")
+        self._commit_on(
+            self.BRANCH,
+            "spec/openapi.yaml",
+            yaml.safe_dump(_public_spec_document("intermedia")),
+            "Sincronizar el spec público",
+        )
+
+    def _publish(self) -> None:
+        self._git("push", "--quiet", "origin", self.BRANCH, "main")
+        self._git("switch", "--quiet", "main")
+
+    def _subjects(self) -> list[str]:
+        self._git("fetch", "--quiet", "origin")
+        out = self._git("log", "--format=%s", f"origin/main..origin/{self.BRANCH}")
+        return out.splitlines()
+
+    def _tip(self) -> str:
+        return self._git("ls-remote", "origin", self.BRANCH).split()[0]
+
+    def test_existing_branch_is_rebuilt_on_the_current_base(self) -> None:
+        self._open_bot_branch()
+        # La base avanza y toca el mismo archivo: la rama vieja tendría conflicto.
+        self._commit_on(
+            "main",
+            "spec/openapi.yaml",
+            yaml.safe_dump(_public_spec_document("otra")),
+            "avance de la base",
+        )
+        self._publish()
+
+        result = self._run(FAKE_GH_PR_NUMBER="42")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._subjects(), ["Sincronizar el spec público"])
+        self._git("merge-base", "--is-ancestor", "origin/main", f"origin/{self.BRANCH}")
+
+    def test_manual_commits_survive_the_rebuild(self) -> None:
+        self._open_bot_branch()
+        self._commit_on(self.BRANCH, "cliente.txt", "método nuevo\n", "Agregar el método")
+        self._commit_on("main", "README.md", "avance\n", "avance de la base")
+        self._publish()
+
+        result = self._run(FAKE_GH_PR_NUMBER="42")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._subjects(), ["Sincronizar el spec público", "Agregar el método"]
+        )
+        self.assertEqual(
+            self._git("show", f"origin/{self.BRANCH}:cliente.txt"), "método nuevo\n"
+        )
+
+    def test_conflicting_manual_commit_stops_without_touching_the_branch(self) -> None:
+        self._open_bot_branch()
+        self._commit_on(self.BRANCH, "README.md", "a mano\n", "Editar el README")
+        self._commit_on("main", "README.md", "avance\n", "avance de la base")
+        self._publish()
+        before = self._tip()
+
+        result = self._run(FAKE_GH_PR_NUMBER="42")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no aplica sobre main", result.stderr)
+        self.assertEqual(self._tip(), before)
+
+    def test_unchanged_branch_is_not_pushed_again(self) -> None:
+        self._publish_first_sync()
+        before = self._tip()
+        result = self._run(FAKE_GH_PR_NUMBER="42")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no hace falta empujarla", result.stdout)
+        self.assertEqual(self._tip(), before)
+
+    def _publish_first_sync(self) -> None:
+        self.assertEqual(self._run().returncode, 0)
+        self._git("switch", "--quiet", "main")
+
+    # -- sin el CI del repositorio no hay verde -----------------------------
+
+    def test_other_checks_do_not_count_as_the_repository_ci(self) -> None:
+        result = self._run(
+            AUTO_MERGE="true",
+            FAKE_GH_CHECKS_JSON='[{"name":"Analyze","bucket":"pass","link":"x","workflow":"CodeQL"}]',
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("el CI no arrancó o no terminó", self._log())
+        self.assertNotIn("CALL: fusionar", self._log())
 
 
 if __name__ == "__main__":

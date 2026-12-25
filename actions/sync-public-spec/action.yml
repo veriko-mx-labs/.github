@@ -30,6 +30,10 @@ inputs:
       para el cuerpo del PR. Se ofrece al comando en VERIKO_SYNC_SUMMARY_FILE.
     required: false
     default: ""
+  ci-workflow:
+    description: Nombre del workflow de CI del repositorio. El resultado sólo es verde si ese workflow corrió.
+    required: false
+    default: CI
 
 runs:
   using: composite
@@ -53,5 +57,6 @@ runs:
         AUTO_MERGE: ${{ inputs.auto-merge }}
         DRAFT: ${{ inputs.draft }}
         SUMMARY_FILE: ${{ inputs.summary-file }}
+        CI_WORKFLOW: ${{ inputs.ci-workflow }}
         VALIDATOR: ${{ github.action_path }}/validate_public_spec.py
       run: bash "${{ github.action_path }}/sync_public_spec.sh"
